@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""
+aws-oidc: OIDC credential helper for AWS CLI using PKCE.
+Zero external dependencies beyond Python 3 (macOS Xcode CLT).
+
+Usage as credential_process in ~/.aws/config:
+  [profile myprofile]
+  credential_process = aws-oidc arn:aws:iam::123456789012:role/MyRole
+
+Manual login:
+  aws-oidc arn:aws:iam::123456789012:role/MyRole
+"""
+
+import argparse
+import base64
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ISSUER = "https://authentik.eds.umd.edu/"
+DISCOVERY_URL = "https://authentik.eds.umd.edu/application/o/aws-cli/.well-known/openid-configuration"
+CLIENT_ID = "aws-oidc-cli"
+SCOPES = "openid profile email offline_access"
+LISTEN_PORT = 18000
+CACHE_DIR = Path.home() / ".aws" / "oidc-cache"
+STS_NS = "{https://sts.amazonaws.com/doc/2011-06-15/}"
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --- OIDC Discovery ---
+
+def oidc_discovery(discovery_url):
+    with urllib.request.urlopen(discovery_url) as r:
+        return json.loads(r.read())
+
+
+# --- PKCE ---
+
+def pkce_pair():
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+# --- Browser auth flow ---
+
+def browser_auth(authorize_url, client_id, redirect_uri):
+    verifier, challenge = pkce_pair()
+    state = secrets.token_urlsafe(32)
+
+    params = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": SCOPES,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+    })
+
+    result = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            result["code"] = qs.get("code", [None])[0]
+            result["state"] = qs.get("state", [None])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"Login successful. You can close this tab.")
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", LISTEN_PORT), Handler)
+    webbrowser.open(f"{authorize_url}?{params}")
+    print("Waiting for browser login...", file=sys.stderr)
+    while not result.get("code"):
+        server.handle_request()
+    server.server_close()
+
+    if result.get("state") != state:
+        die("state mismatch in OIDC callback")
+    if not result.get("code"):
+        die("no authorization code received")
+
+    return result["code"], verifier
+
+
+# --- Token exchange ---
+
+def exchange_code(token_url, client_id, code, redirect_uri, verifier):
+    data = urllib.parse.urlencode({
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    }).encode()
+    req = urllib.request.Request(token_url, data=data)
+    with urllib.request.urlopen(req) as r:
+        return json.loads(r.read())
+
+
+def try_refresh(token_url, client_id, refresh_tok):
+    data = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "client_id": client_id,
+        "refresh_token": refresh_tok,
+    }).encode()
+    req = urllib.request.Request(token_url, data=data)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError:
+        return None
+
+
+# --- Token cache ---
+
+def cache_path(issuer, client_id):
+    key = hashlib.sha256(f"{issuer}:{client_id}".encode()).hexdigest()[:16]
+    return CACHE_DIR / f"{key}.json"
+
+
+def load_cache(issuer, client_id):
+    p = cache_path(issuer, client_id)
+    if p.exists():
+        with open(p) as f:
+            return json.load(f)
+    return None
+
+
+def save_cache(issuer, client_id, tokens):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    p = cache_path(issuer, client_id)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(tokens, f)
+
+
+# --- Get a valid ID token (cached, refreshed, or fresh) ---
+
+def get_id_token(issuer, discovery_url, client_id):
+    config = oidc_discovery(discovery_url)
+    token_url = config["token_endpoint"]
+    authorize_url = config["authorization_endpoint"]
+    redirect_uri = f"http://localhost:{LISTEN_PORT}/callback"
+
+    cached = load_cache(issuer, client_id)
+    if cached:
+        if time.time() < cached.get("expires_at", 0) - 30:
+            return cached["id_token"]
+
+        if cached.get("refresh_token"):
+            tokens = try_refresh(token_url, client_id, cached["refresh_token"])
+            if tokens and "id_token" in tokens:
+                tokens["expires_at"] = time.time() + tokens.get("expires_in", 300)
+                if "refresh_token" not in tokens:
+                    tokens["refresh_token"] = cached["refresh_token"]
+                save_cache(issuer, client_id, tokens)
+                return tokens["id_token"]
+
+    code, verifier = browser_auth(authorize_url, client_id, redirect_uri)
+    tokens = exchange_code(token_url, client_id, code, redirect_uri, verifier)
+    tokens["expires_at"] = time.time() + tokens.get("expires_in", 300)
+    save_cache(issuer, client_id, tokens)
+    return tokens["id_token"]
+
+
+# --- STS (called directly, no AWS CLI needed) ---
+
+def session_name_from_token(token):
+    """Extract email from JWT payload for use as the STS session name."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)  # pad base64
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        email = claims.get("email", "")
+        # STS session name: alphanumeric, plus ,.@-_ and max 64 chars
+        name = email.split("@")[0] if email else os.environ.get("USER", "oidc")
+        return re.sub(r"[^\w+=,.@-]", "_", name)[:64]
+    except Exception:
+        return os.environ.get("USER", "oidc")
+
+
+def _require_text(el, tag):
+    child = el.find(tag)
+    if child is None or child.text is None:
+        die(f"missing field in STS response: {tag}")
+    return child.text
+
+
+def sts_assume_role(role_arn, token):
+    data = urllib.parse.urlencode({
+        "Action": "AssumeRoleWithWebIdentity",
+        "Version": "2011-06-15",
+        "RoleArn": role_arn,
+        "RoleSessionName": session_name_from_token(token),
+        "WebIdentityToken": token,
+    }).encode()
+
+    req = urllib.request.Request("https://sts.amazonaws.com/", data=data)
+    try:
+        with urllib.request.urlopen(req) as r:
+            tree = ET.parse(r)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        die(f"STS error ({e.code}): {body}")
+
+    root = tree.getroot()
+    creds = root.find(f".//{STS_NS}Credentials")
+    if creds is None:
+        die("no credentials in STS response")
+
+    return {
+        "Version": 1,
+        "AccessKeyId": _require_text(creds, f"{STS_NS}AccessKeyId"),
+        "SecretAccessKey": _require_text(creds, f"{STS_NS}SecretAccessKey"),
+        "SessionToken": _require_text(creds, f"{STS_NS}SessionToken"),
+        "Expiration": _require_text(creds, f"{STS_NS}Expiration"),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="OIDC credential helper for AWS CLI using PKCE",
+        epilog="""setup:
+  Add a profile to ~/.aws/config:
+
+    [profile myprofile]
+    credential_process = aws-oidc arn:aws:iam::123456789012:role/MyRole
+    region = us-east-1
+
+  Then use it with: aws --profile myprofile sts get-caller-identity
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("role_arn", help="IAM role ARN to assume")
+    parser.add_argument("--issuer", default=ISSUER)
+    parser.add_argument("--discovery-url", default=DISCOVERY_URL)
+    parser.add_argument("--client-id", default=CLIENT_ID)
+    args = parser.parse_args()
+
+    try:
+        token = get_id_token(args.issuer, args.discovery_url, args.client_id)
+        creds = sts_assume_role(args.role_arn, token)
+        print(json.dumps(creds))
+    except urllib.error.URLError as e:
+        die(f"network error: {e}")
+    except KeyboardInterrupt:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
