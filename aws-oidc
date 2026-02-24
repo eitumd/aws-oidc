@@ -27,8 +27,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-ISSUER = "https://authentik.eds.umd.edu/"
-DISCOVERY_URL = "https://authentik.eds.umd.edu/application/o/aws-cli/.well-known/openid-configuration"
+ISSUER = "https://authentik.eds.umd.edu/application/o/aws-cli/"
 CLIENT_ID = "aws-oidc-cli"
 SCOPES = "openid profile email offline_access"
 LISTEN_PORT = 18000
@@ -43,8 +42,9 @@ def die(msg):
 
 # --- OIDC Discovery ---
 
-def oidc_discovery(discovery_url):
-    with urllib.request.urlopen(discovery_url) as r:
+def oidc_discovery(issuer):
+    url = issuer.rstrip("/") + "/.well-known/openid-configuration"
+    with urllib.request.urlopen(url) as r:
         return json.loads(r.read())
 
 
@@ -162,8 +162,8 @@ def save_cache(issuer, client_id, tokens):
 
 # --- Get a valid ID token (cached, refreshed, or fresh) ---
 
-def get_id_token(issuer, discovery_url, client_id):
-    config = oidc_discovery(discovery_url)
+def get_id_token(issuer, client_id):
+    config = oidc_discovery(issuer)
     token_url = config["token_endpoint"]
     authorize_url = config["authorization_endpoint"]
     redirect_uri = f"http://localhost:{LISTEN_PORT}/callback"
@@ -259,12 +259,11 @@ def main():
     )
     parser.add_argument("role_arn", help="IAM role ARN to assume")
     parser.add_argument("--issuer", default=ISSUER)
-    parser.add_argument("--discovery-url", default=DISCOVERY_URL)
     parser.add_argument("--client-id", default=CLIENT_ID)
     args = parser.parse_args()
 
     try:
-        token = get_id_token(args.issuer, args.discovery_url, args.client_id)
+        token = get_id_token(args.issuer, args.client_id)
         creds = sts_assume_role(args.role_arn, token)
         print(json.dumps(creds))
     except urllib.error.URLError as e:
