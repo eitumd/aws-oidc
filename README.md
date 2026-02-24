@@ -2,7 +2,7 @@
 
 OIDC credential helper for AWS CLI using PKCE. Zero external dependencies beyond Python 3.
 
-Authenticates via browser login to [Authentik](https://authentik.eds.umd.edu/), exchanges the ID token for temporary AWS credentials via STS `AssumeRoleWithWebIdentity`, and outputs them in `credential_process` format.
+Authenticates via browser login to your OIDC provider, exchanges the ID token for temporary AWS credentials via STS `AssumeRoleWithWebIdentity`, and outputs them in `credential_process` format.
 
 ## Install
 
